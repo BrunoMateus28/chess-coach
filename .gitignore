@@ -1,0 +1,19 @@
+# Variáveis de ambiente e segredos
+.env
+
+# Ambiente virtual Python
+.venv/
+venv/
+env/
+
+# Cache do Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Arquivos de sistema (macOS / Windows)
+.DS_Store
+Thumbs.db
+
+# Relatórios gerados localmente
+relatorios_xadrez/
