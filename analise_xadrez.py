@@ -2,6 +2,7 @@ import io
 import json
 import os
 import shutil
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 import chess.engine
@@ -9,7 +10,7 @@ import chess.pgn
 import requests
 from dotenv import load_dotenv
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 # Carrega variáveis do .env
 BASE_DIR = Path(__file__).resolve().parent
@@ -27,6 +28,7 @@ OUTPUT_DIR = BASE_DIR / "relatorios_xadrez"
 DATA_DIR = BASE_DIR / "data"
 CACHE_FILE = DATA_DIR / "analyzed_games.json"
 HISTORY_FILE = DATA_DIR / "coaching_history.json"
+REPORT_CACHE_FILE = DATA_DIR / "last_report.json"
 
 HEADERS = {"User-Agent": f"ChessGeminiCoach/1.0 (username: {USERNAME})"}
 
@@ -76,8 +78,8 @@ def analyze_single_game(g: dict, engine: chess.engine.SimpleEngine) -> dict | No
     result = pgn.headers.get("Result", "")
     eco = pgn.headers.get("ECO", "Desconhecida")
     opening_name = pgn.headers.get("ECOUrl", "").split("/")[-1] or eco
+    game_url = g.get("url", "")
 
-    # Extrai o rating do jogador naquela partida
     player_rating = int(
         pgn.headers.get("WhiteElo" if is_white else "BlackElo", 0) or 0
     )
@@ -95,7 +97,6 @@ def analyze_single_game(g: dict, engine: chess.engine.SimpleEngine) -> dict | No
     prev_eval = 20
 
     for move_num, move in enumerate(pgn.mainline_moves(), start=1):
-        fen_before = board.fen()
         san_move = board.san(move)
         turn = board.turn
         board.push(move)
@@ -121,6 +122,9 @@ def analyze_single_game(g: dict, engine: chess.engine.SimpleEngine) -> dict | No
                     if move_num <= 20
                     else ("Meio-jogo" if move_num <= 60 else "Final")
                 )
+                # O parâmetro ?move=move_num abre o Chess.com exatamente no lance (ply)
+                direct_link = f"{game_url}?move={move_num}" if game_url else ""
+
                 mistakes.append(
                     {
                         "opening": op_key,
@@ -129,7 +133,7 @@ def analyze_single_game(g: dict, engine: chess.engine.SimpleEngine) -> dict | No
                         "played": san_move,
                         "best_move": best_move,
                         "cp_loss": cp_loss,
-                        "fen_before": fen_before,
+                        "game_url": direct_link,
                     }
                 )
             prev_eval = score
@@ -140,7 +144,7 @@ def analyze_single_game(g: dict, engine: chess.engine.SimpleEngine) -> dict | No
                 prev_eval = score
 
     return {
-        "url": g["url"],
+        "url": game_url,
         "end_time": g["end_time"],
         "rating": player_rating,
         "outcome": outcome,
@@ -153,7 +157,9 @@ def build_90_day_report(games: list[dict]) -> dict:
     cache: dict = load_json(CACHE_FILE, {})
     new_games = [g for g in games if g["url"] not in cache]
 
-    print(f"    Cache: {len(games) - len(new_games)} partidas já analisadas | {len(new_games)} novas para processar.")
+    print(
+        f"    Cache: {len(games) - len(new_games)} partidas já analisadas | {len(new_games)} novas para processar."
+    )
 
     if new_games:
         with chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH) as engine:
@@ -167,7 +173,6 @@ def build_90_day_report(games: list[dict]) -> dict:
 
         save_json(CACHE_FILE, cache)
 
-    # Consolida apenas as partidas dentro da janela atual de 90 dias
     active_urls = {g["url"] for g in games}
     window_records = [cache[url] for url in active_urls if url in cache]
     window_records.sort(key=lambda x: x["end_time"])
@@ -201,10 +206,12 @@ def build_90_day_report(games: list[dict]) -> dict:
 
     summary["critical_mistakes"].sort(key=lambda x: x["cp_loss"], reverse=True)
     summary["critical_mistakes"] = summary["critical_mistakes"][:45]
+
+    save_json(REPORT_CACHE_FILE, summary)
     return summary
 
 
-def generate_gemini_coaching(report: dict) -> str:
+def generate_gemini_coaching(report: dict, max_retries: int = 5) -> str:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise ValueError("GEMINI_API_KEY não encontrada no arquivo .env")
@@ -216,21 +223,28 @@ def generate_gemini_coaching(report: dict) -> str:
         "Você é um Grande Mestre e treinador de xadrez especializado em evolução de rating "
         "de jogadores intermediários (faixa 1100-1500 para 1800-2000). "
         "Seja direto, técnico, cirúrgico e baseie todas as afirmações exclusivamente nos dados fornecidos. "
-        "Compare sempre com o histórico de diagnósticos anteriores quando disponível."
+        "Sempre inclua os links clicáveis (`game_url`) das partidas ao citar exemplos de erros."
     )
 
     report_json = json.dumps(report, ensure_ascii=False, indent=2)
-    history_json = json.dumps(history[-3:], ensure_ascii=False, indent=2) if history else "Nenhum histórico anterior (primeira avaliação)."
+    history_json = (
+        json.dumps(history[-3:], ensure_ascii=False, indent=2)
+        if history
+        else "Nenhum histórico anterior (primeira avaliação)."
+    )
 
     prompt = (
-        "Analise os dados consolidados das minhas últimas partidas (90 dias) no Chess.com e compare com minhas avaliações anteriores.\n\n"
+        "Analise os dados consolidados das minhas últimas partidas (90 dias) no Chess.com e compare com minhas avaliações anteriores.\n"
+        "Cada erro crítico traz o lance jogado (`played`), o melhor lance apontado pelo Stockfish (`best_move`), "
+        "a perda em centipawns (`cp_loss`) e o link direto para o momento do erro (`game_url`).\n\n"
         "Gere um relatório estruturado em Markdown contendo:\n\n"
         "1. **Evolução e Comparativo com Avaliações Anteriores:**\n"
         "   - Compare meu rating, taxa de vitória e reincidência de erros em relação ao histórico enviado abaixo.\n"
         "   - Houve melhora real nos pontos fracos apontados anteriormente ou os mesmos padrões persistem?\n\n"
         "2. **Raio-X Estatístico e Padrões de Erro Atuais:**\n"
         "   - Em qual fase do jogo (Abertura, Meio-jogo ou Final) estou perdendo mais pontos?\n"
-        "   - Analisando `played` vs `best_move` nos FENs enviados, quais são os 3 padrões táticos ou posicionais mais recorrentes agora? Cite exemplos reais.\n\n"
+        "   - Analisando `played` vs `best_move`, quais são os 3 padrões táticos ou posicionais mais recorrentes agora? "
+        "Cite exemplos reais formatados com o link clicável do Chess.com (ex: `[Lance 14: Cxe5 vs O-O](game_url)`).\n\n"
         "3. **Auditoria do Repertório de Aberturas:**\n"
         "   - Avalie meu desempenho nas linhas mais jogadas e aponte onde estou saindo pior da abertura.\n\n"
         "4. **Plano de Treinamento Ajustado (Próximo Ciclo):**\n"
@@ -240,17 +254,38 @@ def generate_gemini_coaching(report: dict) -> str:
         f"### Dados Consolidados Atuais (90 dias):\n{report_json}"
     )
 
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            temperature=0.3,
-        ),
-    )
-    coaching_text = response.text
+    # Loop com retry e backoff exponencial para erros 503/429
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.8-flash",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.3,
+                ),
+            )
+            coaching_text = response.text
+            break
+        except errors.ServerError as e:
+            if attempt == max_retries:
+                raise
+            wait_seconds = 15 * (2 ** (attempt - 1))  # 15s, 30s, 60s, 120s
+            print(
+                f"    [Aviso] Servidor do Gemini sobrecarregado (Erro {e.code}). "
+                f"Tentativa {attempt}/{max_retries}. Aguardando {wait_seconds}s..."
+            )
+            time.sleep(wait_seconds)
+        except errors.ClientError as e:
+            if e.code == 429 and attempt < max_retries:
+                wait_seconds = 20 * attempt
+                print(
+                    f"    [Aviso] Limite de taxa atingido (429). Aguardando {wait_seconds}s..."
+                )
+                time.sleep(wait_seconds)
+            else:
+                raise
 
-    # Salva um resumo compacto deste ciclo na memória evolutiva
     history.append(
         {
             "date": datetime.now().strftime("%Y-%m-%d"),
@@ -258,7 +293,7 @@ def generate_gemini_coaching(report: dict) -> str:
             "total_games_90d": report["total_games"],
             "new_games_analyzed": report["new_games_since_last_run"],
             "record": f"{report['wins']}W-{report['losses']}L-{report['draws']}D",
-            "coaching_summary": coaching_text[:1800],  # Guarda os pontos principais para comparação futura
+            "coaching_summary": coaching_text[:1800],
         }
     )
     save_json(HISTORY_FILE, history)
@@ -276,7 +311,9 @@ if __name__ == "__main__":
     report = build_90_day_report(games)
 
     if report["new_games_since_last_run"] == 0 and HISTORY_FILE.exists():
-        print("Nenhuma partida nova desde a última análise. Encerrando sem gastar tokens da API.")
+        print(
+            "Nenhuma partida nova desde a última análise. Encerrando sem gastar tokens da API."
+        )
     else:
         print("3/3 Enviando relatório e histórico evolutivo para o Gemini...")
         coaching_md = generate_gemini_coaching(report)
