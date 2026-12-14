@@ -17,3 +17,6 @@ Thumbs.db
 
 # Relatórios gerados localmente
 relatorios_xadrez/
+
+# Cache e memória evolutiva local
+data/

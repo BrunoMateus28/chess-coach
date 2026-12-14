@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-# Carrega as variáveis do arquivo .env na mesma pasta do script
+# Carrega variáveis do .env
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -22,9 +22,26 @@ if not USERNAME:
 STOCKFISH_PATH = shutil.which("stockfish") or "/opt/homebrew/bin/stockfish"
 TIME_CLASS = "rapid"
 MIN_CP_LOSS = 150
+
 OUTPUT_DIR = BASE_DIR / "relatorios_xadrez"
+DATA_DIR = BASE_DIR / "data"
+CACHE_FILE = DATA_DIR / "analyzed_games.json"
+HISTORY_FILE = DATA_DIR / "coaching_history.json"
 
 HEADERS = {"User-Agent": f"ChessGeminiCoach/1.0 (username: {USERNAME})"}
+
+
+def load_json(path: Path, default):
+    if path.exists():
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return default
+
+
+def save_json(path: Path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 
 def get_last_3_months_urls(username: str) -> list[str]:
@@ -49,12 +66,123 @@ def fetch_games(archive_urls: list[str]) -> list[dict]:
     return games
 
 
-def analyze_with_stockfish(games: list[dict]) -> dict:
+def analyze_single_game(g: dict, engine: chess.engine.SimpleEngine) -> dict | None:
+    pgn = chess.pgn.read_game(io.StringIO(g["pgn"]))
+    if not pgn:
+        return None
+
+    is_white = pgn.headers.get("White", "").lower() == USERNAME.lower()
+    color = chess.WHITE if is_white else chess.BLACK
+    result = pgn.headers.get("Result", "")
+    eco = pgn.headers.get("ECO", "Desconhecida")
+    opening_name = pgn.headers.get("ECOUrl", "").split("/")[-1] or eco
+
+    # Extrai o rating do jogador naquela partida
+    player_rating = int(
+        pgn.headers.get("WhiteElo" if is_white else "BlackElo", 0) or 0
+    )
+
+    if (is_white and result == "1-0") or (not is_white and result == "0-1"):
+        outcome = "wins"
+    elif result == "1/2-1/2":
+        outcome = "draws"
+    else:
+        outcome = "losses"
+
+    op_key = f"{opening_name} ({'Brancas' if is_white else 'Pretas'})"
+    mistakes = []
+    board = pgn.board()
+    prev_eval = 20
+
+    for move_num, move in enumerate(pgn.mainline_moves(), start=1):
+        fen_before = board.fen()
+        san_move = board.san(move)
+        turn = board.turn
+        board.push(move)
+
+        if turn == color:
+            info = engine.analyse(board, chess.engine.Limit(depth=12))
+            score = info["score"].white().score(mate_score=10000)
+            if score is None:
+                continue
+
+            cp_loss = (prev_eval - score) if is_white else (score - prev_eval)
+
+            if cp_loss >= MIN_CP_LOSS:
+                board.pop()
+                best_info = engine.analyse(board, chess.engine.Limit(depth=12))
+                best_move = (
+                    board.san(best_info["pv"][0]) if best_info.get("pv") else "N/A"
+                )
+                board.push(move)
+
+                phase = (
+                    "Abertura"
+                    if move_num <= 20
+                    else ("Meio-jogo" if move_num <= 60 else "Final")
+                )
+                mistakes.append(
+                    {
+                        "opening": op_key,
+                        "phase": phase,
+                        "move_number": (move_num + 1) // 2,
+                        "played": san_move,
+                        "best_move": best_move,
+                        "cp_loss": cp_loss,
+                        "fen_before": fen_before,
+                    }
+                )
+            prev_eval = score
+        else:
+            info = engine.analyse(board, chess.engine.Limit(depth=10))
+            score = info["score"].white().score(mate_score=10000)
+            if score is not None:
+                prev_eval = score
+
+    return {
+        "url": g["url"],
+        "end_time": g["end_time"],
+        "rating": player_rating,
+        "outcome": outcome,
+        "opening": op_key,
+        "mistakes": mistakes,
+    }
+
+
+def build_90_day_report(games: list[dict]) -> dict:
+    cache: dict = load_json(CACHE_FILE, {})
+    new_games = [g for g in games if g["url"] not in cache]
+
+    print(f"    Cache: {len(games) - len(new_games)} partidas já analisadas | {len(new_games)} novas para processar.")
+
+    if new_games:
+        with chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH) as engine:
+            engine.configure({"Threads": 4})
+            for idx, g in enumerate(new_games, start=1):
+                parsed = analyze_single_game(g, engine)
+                if parsed:
+                    cache[g["url"]] = parsed
+                if idx % 10 == 0 or idx == len(new_games):
+                    print(f"    Progresso Stockfish: {idx}/{len(new_games)}")
+
+        save_json(CACHE_FILE, cache)
+
+    # Consolida apenas as partidas dentro da janela atual de 90 dias
+    active_urls = {g["url"] for g in games}
+    window_records = [cache[url] for url in active_urls if url in cache]
+    window_records.sort(key=lambda x: x["end_time"])
+
+    current_rating = window_records[-1]["rating"] if window_records else 0
+    start_rating = window_records[0]["rating"] if window_records else 0
+
     summary = {
         "player": USERNAME,
         "period": "Últimos 90 dias",
         "time_class": TIME_CLASS,
-        "total_games": len(games),
+        "rating_start_90d": start_rating,
+        "rating_current": current_rating,
+        "total_games": len(window_records),
+        "new_games_since_last_run": len(new_games),
         "wins": 0,
         "losses": 0,
         "draws": 0,
@@ -62,86 +190,14 @@ def analyze_with_stockfish(games: list[dict]) -> dict:
         "critical_mistakes": [],
     }
 
-    with chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH) as engine:
-        engine.configure({"Threads": 4})
-
-        for g in games:
-            pgn = chess.pgn.read_game(io.StringIO(g["pgn"]))
-            if not pgn:
-                continue
-
-            is_white = pgn.headers.get("White", "").lower() == USERNAME.lower()
-            color = chess.WHITE if is_white else chess.BLACK
-            result = pgn.headers.get("Result", "")
-            eco = pgn.headers.get("ECO", "Desconhecida")
-            opening_name = pgn.headers.get("ECOUrl", "").split("/")[-1] or eco
-
-            if (is_white and result == "1-0") or (not is_white and result == "0-1"):
-                summary["wins"] += 1
-                outcome_key = "wins"
-            elif result == "1/2-1/2":
-                summary["draws"] += 1
-                outcome_key = "draws"
-            else:
-                summary["losses"] += 1
-                outcome_key = "losses"
-
-            op_key = f"{opening_name} ({'Brancas' if is_white else 'Pretas'})"
-            op_stats = summary["openings"].setdefault(
-                op_key, {"games": 0, "wins": 0, "losses": 0, "draws": 0}
-            )
-            op_stats["games"] += 1
-            op_stats[outcome_key] += 1
-
-            board = pgn.board()
-            prev_eval = 20
-
-            for move_num, move in enumerate(pgn.mainline_moves(), start=1):
-                fen_before = board.fen()
-                san_move = board.san(move)
-                turn = board.turn
-                board.push(move)
-
-                if turn == color:
-                    info = engine.analyse(board, chess.engine.Limit(depth=12))
-                    score = info["score"].white().score(mate_score=10000)
-                    if score is None:
-                        continue
-
-                    cp_loss = (prev_eval - score) if is_white else (score - prev_eval)
-
-                    if cp_loss >= MIN_CP_LOSS:
-                        board.pop()
-                        best_info = engine.analyse(board, chess.engine.Limit(depth=12))
-                        best_move = (
-                            board.san(best_info["pv"][0])
-                            if best_info.get("pv")
-                            else "N/A"
-                        )
-                        board.push(move)
-
-                        phase = (
-                            "Abertura"
-                            if move_num <= 20
-                            else ("Meio-jogo" if move_num <= 60 else "Final")
-                        )
-                        summary["critical_mistakes"].append(
-                            {
-                                "opening": op_key,
-                                "phase": phase,
-                                "move_number": (move_num + 1) // 2,
-                                "played": san_move,
-                                "best_move": best_move,
-                                "cp_loss": cp_loss,
-                                "fen_before": fen_before,
-                            }
-                        )
-                    prev_eval = score
-                else:
-                    info = engine.analyse(board, chess.engine.Limit(depth=10))
-                    score = info["score"].white().score(mate_score=10000)
-                    if score is not None:
-                        prev_eval = score
+    for rec in window_records:
+        summary[rec["outcome"]] += 1
+        op_stats = summary["openings"].setdefault(
+            rec["opening"], {"games": 0, "wins": 0, "losses": 0, "draws": 0}
+        )
+        op_stats["games"] += 1
+        op_stats[rec["outcome"]] += 1
+        summary["critical_mistakes"].extend(rec["mistakes"])
 
     summary["critical_mistakes"].sort(key=lambda x: x["cp_loss"], reverse=True)
     summary["critical_mistakes"] = summary["critical_mistakes"][:45]
@@ -154,33 +210,34 @@ def generate_gemini_coaching(report: dict) -> str:
         raise ValueError("GEMINI_API_KEY não encontrada no arquivo .env")
 
     client = genai.Client(api_key=api_key)
+    history: list = load_json(HISTORY_FILE, [])
 
     system_instruction = (
         "Você é um Grande Mestre e treinador de xadrez especializado em evolução de rating "
         "de jogadores intermediários (faixa 1100-1500 para 1800-2000). "
-        "Seja direto, técnico, cirúrgico e baseie todas as afirmações exclusivamente nos dados fornecidos."
+        "Seja direto, técnico, cirúrgico e baseie todas as afirmações exclusivamente nos dados fornecidos. "
+        "Compare sempre com o histórico de diagnósticos anteriores quando disponível."
     )
 
     report_json = json.dumps(report, ensure_ascii=False, indent=2)
+    history_json = json.dumps(history[-3:], ensure_ascii=False, indent=2) if history else "Nenhum histórico anterior (primeira avaliação)."
 
     prompt = (
-        "Analise os dados consolidados das minhas últimas partidas (90 dias) no Chess.com.\n"
-        "Observe que cada erro crítico já traz o lance jogado (`played`), o melhor lance apontado pelo Stockfish (`best_move`), "
-        "a perda em centipawns (`cp_loss`) e o `fen_before`.\n\n"
+        "Analise os dados consolidados das minhas últimas partidas (90 dias) no Chess.com e compare com minhas avaliações anteriores.\n\n"
         "Gere um relatório estruturado em Markdown contendo:\n\n"
-        "1. **Raio-X Estatístico e Padrões de Erro:**\n"
+        "1. **Evolução e Comparativo com Avaliações Anteriores:**\n"
+        "   - Compare meu rating, taxa de vitória e reincidência de erros em relação ao histórico enviado abaixo.\n"
+        "   - Houve melhora real nos pontos fracos apontados anteriormente ou os mesmos padrões persistem?\n\n"
+        "2. **Raio-X Estatístico e Padrões de Erro Atuais:**\n"
         "   - Em qual fase do jogo (Abertura, Meio-jogo ou Final) estou perdendo mais pontos?\n"
-        "   - Analisando a diferença entre `played` e `best_move` nos FENs enviados, quais são os 3 padrões táticos ou posicionais "
-        "mais recorrentes nos meus erros (ex: visão de túnel, peças desprotegidas, falhas em cálculo de 2-3 lances, ruptura de peões prematura)? "
-        "Cite exemplos reais dos dados (lance + posição).\n\n"
-        "2. **Auditoria do Repertório de Aberturas:**\n"
-        "   - Avalie meu desempenho nas linhas mais jogadas (especialmente 1. e4 como Escocesa/Italiana e respostas de pretas).\n"
-        "   - Aponte onde estou saindo pior da abertura e o conceito estratégico que está faltando nessas estruturas.\n\n"
-        "3. **Plano de Treinamento Prático (Ciclo de 4 Semanas):**\n"
-        "   - **O que estudar:** Liste os temas exatos (ex: tipos de finais, temas táticos específicos, estruturas de peões) ordenados por impacto no rating.\n"
-        "   - **Como estudar (Rotina Semanal):** Defina uma rotina realista dividindo tempo entre prática deliberada (puzzles temáticos sem adivinhar), "
-        "partidas lentas/rápidas e revisão pós-jogo.\n\n"
-        f"Dados das partidas:\n{report_json}"
+        "   - Analisando `played` vs `best_move` nos FENs enviados, quais são os 3 padrões táticos ou posicionais mais recorrentes agora? Cite exemplos reais.\n\n"
+        "3. **Auditoria do Repertório de Aberturas:**\n"
+        "   - Avalie meu desempenho nas linhas mais jogadas e aponte onde estou saindo pior da abertura.\n\n"
+        "4. **Plano de Treinamento Ajustado (Próximo Ciclo):**\n"
+        "   - **O que estudar:** Temas prioritários ordenados por impacto no rating.\n"
+        "   - **Como estudar:** Rotina semanal prática.\n\n"
+        f"### Histórico de Avaliações Anteriores (até 3 últimas):\n{history_json}\n\n"
+        f"### Dados Consolidados Atuais (90 dias):\n{report_json}"
     )
 
     response = client.models.generate_content(
@@ -191,27 +248,44 @@ def generate_gemini_coaching(report: dict) -> str:
             temperature=0.3,
         ),
     )
-    
-    return response.text
+    coaching_text = response.text
+
+    # Salva um resumo compacto deste ciclo na memória evolutiva
+    history.append(
+        {
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "rating_current": report["rating_current"],
+            "total_games_90d": report["total_games"],
+            "new_games_analyzed": report["new_games_since_last_run"],
+            "record": f"{report['wins']}W-{report['losses']}L-{report['draws']}D",
+            "coaching_summary": coaching_text[:1800],  # Guarda os pontos principais para comparação futura
+        }
+    )
+    save_json(HISTORY_FILE, history)
+
+    return coaching_text
 
 
 if __name__ == "__main__":
     print(f"1/3 Baixando partidas de {USERNAME} no Chess.com...")
     urls = get_last_3_months_urls(USERNAME)
     games = fetch_games(urls)
-    print(f"    {len(games)} partidas encontradas nos últimos 90 dias.")
+    print(f"    {len(games)} partidas encontradas na janela de 90 dias.")
 
-    print("2/3 Processando lances críticos com Stockfish...")
-    report = analyze_with_stockfish(games)
+    print("2/3 Processando partidas inéditas com Stockfish...")
+    report = build_90_day_report(games)
 
-    print("3/3 Enviando relatório para o Gemini...")
-    coaching_md = generate_gemini_coaching(report)
+    if report["new_games_since_last_run"] == 0 and HISTORY_FILE.exists():
+        print("Nenhuma partida nova desde a última análise. Encerrando sem gastar tokens da API.")
+    else:
+        print("3/3 Enviando relatório e histórico evolutivo para o Gemini...")
+        coaching_md = generate_gemini_coaching(report)
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    output_file = OUTPUT_DIR / f"Diagnostico_Xadrez_{today_str}.md"
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        output_file = OUTPUT_DIR / f"Diagnostico_Xadrez_{today_str}.md"
 
-    with open(output_file, "w", encoding="utf-8") as f:
-        f.write(coaching_md)
+        with open(output_file, "w", encoding="utf-8") as f:
+            f.write(coaching_md)
 
-    print(f"Concluído! Plano de estudo salvo em: {output_file}")
+        print(f"Concluído! Plano de estudo salvo em: {output_file}")
